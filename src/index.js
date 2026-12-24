@@ -33,7 +33,7 @@ export class ErpContainer extends DurableObject {
       try {
         const r = await port.fetch("http://container/static/ready", { signal: AbortSignal.timeout(1000) });
         await r.body?.cancel();
-        return; // any HTTP answer means the server is up
+        return;
       } catch {
         await scheduler.wait(200);
       }
@@ -46,7 +46,6 @@ export default {
   async fetch(request, env) {
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
     const path = new URL(request.url).pathname;
-    // Stricter for login, OTP and registration submissions
     const sensitive = request.method === "POST" && ["/", "/otp", "/register"].includes(path);
     const limit = sensitive ? rateLimit("auth:" + ip, 30) : rateLimit("all:" + ip, 600);
     if (!limit.allowed) {
@@ -54,7 +53,6 @@ export default {
         { status: 429, headers: securityHeaders({ "retry-after": "60" }) });
     }
 
-    // One instance only: OTPs are kept in the app's memory
     const response = await env.ERP.getByName("main").fetch(request);
     const secured = new Response(response.body, response);
     for (const [k, v] of Object.entries(securityHeaders())) secured.headers.set(k, v);
