@@ -17,7 +17,7 @@
     { "binding": "DB", "database_name": "school-erp", "database_id": "PASTE_D1_DATABASE_ID" }
   ],
   "vars": {
-    "CF_ACCOUNT_ID": "PASTE_ACCOUNT_ID",
-    "D1_DATABASE_ID": "PASTE_D1_DATABASE_ID"
+    "CF_ACCOUNT_ID": "techwings-erp-db",
+    "D1_DATABASE_ID": "579ab9e3-2398-41b9-9f25-326408a52a79"
   }
 }
