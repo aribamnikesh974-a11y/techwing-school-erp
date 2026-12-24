@@ -1,24 +1,23 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
   "name": "techwing-school-erp",
   "main": "src/index.js",
-  "compatibility_date": "2026-12-24",
-  "observability": {
-    "enabled": true
+  "compatibility_date": "2026-12-19",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "containers": [
+    { "class_name": "ErpContainer", "image": "./Dockerfile", "max_instances": 1 }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "ERP", "class_name": "ErpContainer" }]
   },
-  "assets": {
-    "directory": "./static",
-    "binding": "ASSETS"
+  "exports": {
+    "ErpContainer": { "type": "durable-object", "storage": "sqlite" }
   },
   "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "school-erp",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
-    }
+    { "binding": "DB", "database_name": "school-erp", "database_id": "PASTE_D1_DATABASE_ID" }
   ],
   "vars": {
-    "DEV_MODE": "0",
-    "WA_API_VERSION": "v21.0"
+    "CF_ACCOUNT_ID": "PASTE_ACCOUNT_ID",
+    "D1_DATABASE_ID": "PASTE_D1_DATABASE_ID"
   }
 }
