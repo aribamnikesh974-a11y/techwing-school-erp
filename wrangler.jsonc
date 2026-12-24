@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "techwing-school-erp",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-24",
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "./static",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "school-erp",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    }
+  ],
+  "vars": {
+    "DEV_MODE": "0",
+    "WA_API_VERSION": "v21.0"
+  }
+}
