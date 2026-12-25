@@ -1,546 +1,524 @@
-import os, io, csv, json, re, ssl, sys, time, secrets, hashlib, smtplib, traceback, datetime as dt, sqlite3, requests
+import os
+import re
+import secrets
+import smtplib
+import ssl
+import time
 from email.message import EmailMessage
+from functools import wraps
 from urllib.parse import quote
-from flask import Flask, request, session, redirect, abort, flash, render_template_string, Response, send_from_directory
-from werkzeug.security import generate_password_hash as hpw, check_password_hash as cpw
 
-try:
-    import pymysql
-    from pymysql.cursors import DictCursor
-except ImportError:
-    pymysql = None
-    DictCursor = None
+import pymysql
+from flask import (
+    Flask,
+    jsonify,
+    redirect,
+    request,
+    send_file,
+    session,
+    url_for,
+)
+from werkzeug.security import check_password_hash, generate_password_hash
 
-E = os.environ.get
-DEV = E("DEV_MODE") == "1"
 app = Flask(__name__)
+
+
+def E(name: str, default: str = "") -> str:
+    return os.environ.get(name, default)
+
+
 app.secret_key = E("SECRET_KEY") or secrets.token_hex(32)
-app.config.update(MAX_CONTENT_LENGTH=5_000_000, SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=not DEV)
-SESSIONS = [f"{y}-{str(y+1)[2:]}" for y in range(2027, 2032)]
-ROLES = ["admin", "principal", "accountant", "teacher", "nonteaching"]
-PUNCHERS = ("teacher", "nonteaching", "principal")
-TABLES = ["students", "staff", "deposits", "fees", "expenses", "loans", "attendance", "salary_bills", "exams", "backups"]
-PENDING = {}
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=E("SESSION_COOKIE_SECURE", "1") == "1",
+)
 
-LOGO_FILE = "55691-removebg-preview.png"
+LOGO_FILE = E("LOGO_FILE", "55691-removebg-preview.png")
+DEV_MODE = E("DEV_MODE", "0") == "1"
+OTP_TTL_SECONDS = 300
+PENDING_OTPS: dict[str, dict] = {}
 
-@app.get("/logo")
-def logo_file():
-    if os.path.exists(LOGO_FILE):
-        return send_from_directory(".", LOGO_FILE)
-    static_logo = os.path.join("static", LOGO_FILE)
-    if os.path.exists(static_logo):
-        return send_from_directory("static", LOGO_FILE)
-    abort(404)
 
-# ---------- database: TiDB Cloud -> Cloudflare D1 -> SQLite ----------
-def _use_tidb():
-    return bool((E("TIDB_HOST") or "").strip())
-
-def _tidb_ssl_context():
-    ca = (E("TIDB_CA_PATH") or "").strip()
-    ctx = ssl.create_default_context(cafile=ca) if (ca and os.path.exists(ca)) else ssl.create_default_context()
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
+def _ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ca_path = E("TIDB_SSL_CA", "").strip()
+    if ca_path and os.path.exists(ca_path):
+        ctx.load_verify_locations(cafile=ca_path)
     return ctx
 
-def _adapt_sql_mysql(sql):
-    s = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT IGNORE INTO", sql, flags=re.IGNORECASE)
-    s = re.sub(r"\bINSERT\s+OR\s+REPLACE\s+INTO\b", "REPLACE INTO", s, flags=re.IGNORECASE)
-    return s.replace("?", "%s")
 
-def db(sql, p=()):
-    if _use_tidb():
-        if pymysql is None:
-            raise RuntimeError("PyMySQL is not installed. Add PyMySQL and cryptography to requirements.txt.")
-        conn = pymysql.connect(
-            host=E("TIDB_HOST").strip(),
-            port=int((E("TIDB_PORT") or "4000").strip()),
-            user=(E("TIDB_USER") or "").strip(),
-            password=E("TIDB_PASSWORD") or "",
-            database=(E("TIDB_DB") or "techwings_erp").strip(),
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=False,
-            ssl=_tidb_ssl_context(),
-            connect_timeout=15,
-            read_timeout=30,
-            write_timeout=30,
+def db(sql: str, params=(), commit: bool = False):
+    host = E("TIDB_HOST").strip()
+    port = int(E("TIDB_PORT", "4000").strip() or "4000")
+    user = E("TIDB_USER").strip()
+    password = E("TIDB_PASSWORD").strip()
+    database = E("TIDB_DB", "techwings_erp").strip()
+
+    if not host or not user or not database:
+        raise RuntimeError("Missing TIDB_HOST, TIDB_USER, or TIDB_DB environment variable.")
+
+    # Convert SQLite-style '?' placeholders to PyMySQL '%s'
+    mysql_sql = sql.replace("?", "%s")
+
+    conn = pymysql.connect(
+        host=host,
+        port=port,
+        user=user,
+        password=password,
+        database=database,
+        charset="utf8mb4",
+        cursorclass=pymysql.cursors.DictCursor,
+        ssl={"ssl": _ssl_context()},
+        connect_timeout=15,
+        read_timeout=30,
+        write_timeout=30,
+        autocommit=False,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(mysql_sql, params or ())
+            if commit or re.match(r"^\s*(INSERT|UPDATE|DELETE|CREATE|ALTER)\b", mysql_sql, re.I):
+                conn.commit()
+                return cur.lastrowid, cur.rowcount
+            rows = cur.fetchall()
+            return rows, len(rows)
+    finally:
+        conn.close()
+
+
+def q(sql: str, *p):
+    return db(sql, p)[0]
+
+
+def one(sql: str, *p):
+    rows = q(sql, *p)
+    return rows[0] if rows else None
+
+
+def ensure_tables() -> None:
+    db(
+        """
+        CREATE TABLE IF NOT EXISTS schools (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(255) NOT NULL,
+            email VARCHAR(255) NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
-        try:
-            with conn.cursor() as cur:
-                cur.execute(_adapt_sql_mysql(sql), tuple(p))
-                rows_out = cur.fetchall() if cur.description else []
-                last_id = cur.lastrowid
-            conn.commit()
-            return [dict(x) for x in rows_out], last_id
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        """,
+        commit=True,
+    )
+    db(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            school_id INT NULL,
+            name VARCHAR(255) DEFAULT '',
+            email VARCHAR(255) NOT NULL UNIQUE,
+            password_hash VARCHAR(255) NOT NULL,
+            ver INT NOT NULL DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """,
+        commit=True,
+    )
 
-    if E("D1_DATABASE_ID"):
-        url = f"https://api.cloudflare.com/client/v4/accounts/{E('CF_ACCOUNT_ID')}/d1/database/{E('D1_DATABASE_ID')}/query"
-        j = requests.post(url, headers={"Authorization": "Bearer " + E("CF_API_TOKEN")},
-                          json={"sql": sql, "params": list(p)}, timeout=20).json()
-        if not j["success"]:
-            raise RuntimeError(j["errors"])
-        r = j["result"][0]
-        return r["results"], r["meta"].get("last_row_id")
-
-    c = sqlite3.connect("erp.db")
-    c.row_factory = sqlite3.Row
-    with c:
-        cur = c.execute(sql, p)
-        out = [dict(x) for x in cur.fetchall()] if cur.description else []
-        last_id = cur.lastrowid
-    c.close()
-    return out, last_id
-
-def q(sql, *p): return db(sql, p)[0]
-def one(sql, *p): return (q(sql, *p) or [None])[0]
-def add(table, d):
-    ph = "%s" if _use_tidb() else "?"
-    return db(f"INSERT INTO {table}({','.join(d)}) VALUES({','.join([ph]*len(d))})", list(d.values()))[1]
-
-if not _use_tidb() and not E("D1_DATABASE_ID") and os.path.exists("schema.sql"):
-    with sqlite3.connect("erp.db") as c:
-        c.executescript(open("schema.sql").read())
-
-# ---------- OTP, email, WhatsApp ----------
-def mail(to, subject, body):
-    if not E("SMTP_HOST"):
-        if DEV:
-            print("DEV MAIL", to, subject, body)
-            return
-        raise RuntimeError("SMTP is not configured")
-    m = EmailMessage()
-    m["From"], m["To"], m["Subject"] = E("SMTP_USER"), to, subject
-    m.set_content(body)
-    with smtplib.SMTP_SSL(E("SMTP_HOST"), 465) as s:
-        s.login(E("SMTP_USER"), E("SMTP_PASS"))
-        s.send_message(m)
-
-def aadhaar_api(path, data):
-    """Adapter for a licensed Aadhaar KYC provider. Match the fields to your provider's API."""
-    if not E("AADHAAR_API_URL"):
-        if not DEV:
-            raise RuntimeError("Aadhaar provider is not configured")
-        if path == "send":
-            code = f"{secrets.randbelow(10**6):06}"
-            print("DEV Aadhaar OTP (not real verification):", code)
-            return {"ref": "DEV-" + code}
-        return {"verified": data["ref"] == "DEV-" + data["otp"]}
-    r = requests.post(E("AADHAAR_API_URL") + "/" + path, json=data, timeout=20,
-                      headers={"Authorization": "Bearer " + E("AADHAAR_API_KEY")})
-    r.raise_for_status()
-    return r.json()
-
-def otp_start(kind, data, email):
-    code, t = f"{secrets.randbelow(10**6):06}", secrets.token_urlsafe(16)
-    mail(email, "Tech Wing School ERP OTP", f"Your OTP is {code}. Valid for 5 minutes.")
-    PENDING[t] = dict(kind=kind, data=data, h=hashlib.sha256(code.encode()).hexdigest(), exp=time.time()+300, tries=0)
-    session["otp"] = t
-    return redirect("/otp")
-
-def whatsapp(to, text):
-    if E("WA_TOKEN"):
-        r = requests.post(f"https://graph.facebook.com/{E('WA_API_VERSION')}/{E('WA_PHONE_ID')}/messages",
-            headers={"Authorization": "Bearer " + E("WA_TOKEN")}, timeout=20,
-            json={"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text}})
-        return None if r.ok else abort(502, "WhatsApp API rejected the message")
-    return f"https://wa.me/{''.join(filter(str.isdigit, to))}?text={quote(text)}"
-
-# ---------- layout, auth ----------
-BASE = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Tech Wing School ERP</title>
-<style>body{font:15px system-ui;margin:0;background:#0b5d66;color:#132238}nav{background:#063940;padding:8px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
-nav a{color:#fff;text-decoration:none;padding:7px}main{padding:12px;overflow-x:auto}.c{background:#fff;border-radius:12px;padding:14px;margin:0 auto 12px}
-.auth{max-width:380px;text-align:center;background:#d8f5f2;border:1px solid #7fd4cd;box-shadow:0 10px 28px rgba(0,0,0,.22)}
-input,select,textarea,button{font:inherit;padding:9px;margin:3px;border:1px solid #7bb8b5;border-radius:8px;max-width:100%;background:#fff}
-button{background:#0f766e;color:#fff;border:none;cursor:pointer}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid #ccd;padding:4px}
-.logo{width:150px;height:auto;object-fit:contain}video,.shot{width:min(300px,85vw);height:420px;object-fit:cover;border-radius:50%;background:#111;border:5px solid #1d4ed8}
-.id{width:280px;border-left:14px solid #15539b;border-bottom:18px solid #15539b;background:#fff;text-align:center;padding:10px;display:inline-block;margin:6px}
-.id img{width:110px;height:130px;object-fit:cover}@media print{nav,.np,button{display:none}@page{size:landscape}}</style>
-{% if u %}<nav><img src=/logo height=34>{% for p,l in menu %}<a href="/{{p}}">{{l}}</a>{% endfor %}
-<form action=/session method=post><input type=hidden name=csrf value="{{csrf}}"><select name=s onchange=this.form.submit()>{% for s in sessions %}<option {{'selected' if s==cur}}>{{s}}</option>{% endfor %}</select></form><a href=/logout>Sign out</a></nav>{% endif %}
-<main>{% for m in get_flashed_messages() %}<div class=c>{{m}}</div>{% endfor %}BODY</main>
-<script>document.querySelectorAll('form[method=post]').forEach(f=>{if(!f.csrf)f.insertAdjacentHTML('beforeend','<input type=hidden name=csrf value="{{csrf}}">')});
-document.querySelectorAll('input[data-img]').forEach(i=>i.onchange=()=>{let m=new Image();m.onload=()=>{let c=document.createElement('canvas');c.width=240;c.height=300;c.getContext('2d').drawImage(m,0,0,240,300);i.form[i.dataset.img].value=c.toDataURL('image/jpeg',.7)};m.src=URL.createObjectURL(i.files[0])})</script>"""
-
-MENU = [("dashboard","Dashboard",ROLES),("students","Students",ROLES[:4]),("staff","Staff",ROLES[:3]),("fees","Fees",ROLES[:3]),
- ("deposits","Bank",ROLES[:3]),("expenses","Expenses",ROLES[:3]),("loans","Advance Loan",ROLES[:3]),("salary","Salary",ROLES[:3]),
- ("attendance","Attendance",ROLES),("exams","Exams",ROLES[:2]+["teacher"]),("cards","ID/Admit",ROLES[:2]+["teacher"]),
- ("comms","Messages",ROLES[:2]+["teacher"]),("backup","Backup",ROLES[:1]),("settings","Settings",ROLES)]
 
 def me():
     uid = session.get("uid")
     if not uid:
         return None
-    u = one("SELECT * FROM users WHERE id=?", uid)
-    return u if u and u["ver"] == session.get("ver") else None
+    return one("SELECT * FROM users WHERE id=?", uid)
 
-def cur(): return session.get("s", SESSIONS[0])
-def need(*roles):
-    u = me()
-    if not u: abort(401)
-    if u["role"] not in (roles or ROLES): abort(403)
-    return u
 
-def page(body, tail="", **k):
-    u = me()
-    session.setdefault("csrf", secrets.token_hex(16))
-    return render_template_string(BASE.replace("BODY", body+"{{tail|safe}}"), tail=tail, u=u, csrf=session["csrf"], cur=cur(), sessions=SESSIONS,
-        menu=[(p,l) for p,l,r in MENU if u and u["role"] in r], **k)
+def csrf_token() -> str:
+    tok = session.get("csrf")
+    if not tok:
+        tok = secrets.token_hex(16)
+        session["csrf"] = tok
+    return tok
+
+
+def verify_csrf() -> bool:
+    sent = request.form.get("csrf", "")
+    expected = session.get("csrf", "")
+    return bool(sent and expected and secrets.compare_digest(sent, expected))
+
+
+def mail(to_email: str, subject: str, body: str) -> None:
+    host = E("SMTP_HOST").strip()
+    user = E("SMTP_USER").strip()
+    password = E("SMTP_PASS").strip()
+    port = int(E("SMTP_PORT", "587").strip() or "587")
+    sender = E("SMTP_FROM", user or "noreply@techwings.local").strip()
+
+    if DEV_MODE or not host or not user or not password:
+        if not DEV_MODE:
+            raise RuntimeError("SMTP is not configured (set SMTP_HOST, SMTP_USER, SMTP_PASS).")
+        app.logger.warning("[DEV_MODE OTP] To=%s | %s", to_email, body)
+        return
+
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg["Subject"] = subject
+    msg.set_content(body)
+
+    if port == 465:
+        with smtplib.SMTP_SSL(host, port, timeout=20, context=ssl.create_default_context()) as s:
+            s.login(user, password)
+            s.send_message(msg)
+    else:
+        with smtplib.SMTP(host, port, timeout=20) as s:
+            s.starttls(context=ssl.create_default_context())
+            s.login(user, password)
+            s.send_message(msg)
+
+
+def otp_start(purpose: str, email: str, payload: dict) -> str:
+    otp_id = secrets.token_urlsafe(16)
+    code = f"{secrets.randbelow(900000) + 100000:06d}"
+    PENDING_OTPS[otp_id] = {
+        "purpose": purpose,
+        "email": email.strip().lower(),
+        "code": code,
+        "payload": payload,
+        "exp": time.time() + OTP_TTL_SECONDS,
+    }
+    mail(
+        email.strip().lower(),
+        "Tech Wing School ERP - Verification OTP",
+        f"Your OTP code is {code}. It expires in 5 minutes.",
+    )
+    return otp_id
+
+
+def inp(name: str, field_type: str = "text", placeholder: str = "") -> str:
+    label = placeholder or name.replace("_", " ").title()
+    return (
+        f'<input class="field" type="{field_type}" name="{name}" '
+        f'placeholder="{label}" required autocomplete="off">'
+    )
+
+
+def page(body_html: str, error_msg: str = "", info_msg: str = "") -> str:
+    csrf = csrf_token()
+    banner = ""
+    if error_msg:
+        banner += f'<div class="alert err">{error_msg}</div>'
+    if info_msg:
+        banner += f'<div class="alert ok">{info_msg}</div>'
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tech Wing School ERP</title>
+<style>
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: #0b5d66;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }}
+  .card {{
+    width: 100%;
+    max-width: 420px;
+    background: #d8f5f2;
+    border-radius: 18px;
+    padding: 28px 24px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.25);
+    text-align: center;
+  }}
+  .logo {{
+    width: 120px;
+    height: auto;
+    margin: 0 auto 10px;
+    display: block;
+  }}
+  h1 {{
+    margin: 0 0 20px;
+    font-size: 24px;
+    color: #083b42;
+  }}
+  form {{
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }}
+  .field {{
+    width: 100%;
+    padding: 12px 14px;
+    border: 1px solid #88b8b3;
+    border-radius: 10px;
+    background: #ffffff;
+    font-size: 15px;
+  }}
+  .actions {{
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 4px;
+  }}
+  button {{
+    width: 100%;
+    padding: 12px 16px;
+    border: 0;
+    border-radius: 10px;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    background: #0b5d66;
+    color: #ffffff;
+  }}
+  button.secondary {{
+    background: #147d88;
+  }}
+  .links {{
+    margin-top: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }}
+  a {{
+    color: #084c54;
+    font-weight: 600;
+    text-decoration: underline;
+  }}
+  .alert {{
+    padding: 10px 12px;
+    border-radius: 10px;
+    margin-bottom: 14px;
+    font-size: 14px;
+    text-align: left;
+  }}
+  .err {{ background: #fde2e1; color: #8a1c1c; }}
+  .ok  {{ background: #dcfce7; color: #14532d; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    {banner}
+    {body_html.replace("<form method=post>", f'<form method=post><input type="hidden" name="csrf" value="{csrf}">')}
+  </div>
+</body>
+</html>"""
+
+
+LOGO = '<img src="/logo" alt="Tech Wings" class="logo"><h1>Tech Wing School ERP</h1>'
+
 
 @app.get("/health")
 def health():
-    return {"ok": True, "db": "tidb" if _use_tidb() else ("d1" if E("D1_DATABASE_ID") else "sqlite")}
+    try:
+        one("SELECT 1")
+        return jsonify({"status": "ok", "db": "connected"})
+    except Exception as exc:
+        app.logger.exception("Health check failed")
+        return jsonify({"status": "error", "detail": str(exc)}), 500
 
-@app.before_request
-def csrf():
-    if request.method == "POST" and request.form.get("csrf") != session.get("csrf"):
-        abort(400, "Bad CSRF token")
 
-@app.errorhandler(401)
-def e401(e): return redirect("/")
+@app.get("/logo")
+def logo():
+    candidates = [
+        os.path.join(app.root_path, LOGO_FILE),
+        os.path.join(app.root_path, "static", LOGO_FILE),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return send_file(path, mimetype="image/png")
+    return ("Logo not found", 404)
+
+
+@app.route("/", methods=["GET", "POST"])
+def login():
+    if me():
+        return redirect(url_for("dashboard"))
+
+    error = ""
+    info = ""
+    if request.method == "POST":
+        if not verify_csrf():
+            error = "Session expired. Refresh and try again."
+        else:
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            action = request.form.get("action", "login")
+            try:
+                ensure_tables()
+                user = one("SELECT * FROM users WHERE email=?", email)
+                if not user or not check_password_hash(user["password_hash"], password):
+                    error = "Invalid email or password."
+                elif action == "otp":
+                    otp_id = otp_start("login", email, {"uid": user["id"]})
+                    return redirect(url_for("otp_verify", otp_id=otp_id))
+                else:
+                    session["uid"] = user["id"]
+                    return redirect(url_for("dashboard"))
+            except Exception as exc:
+                app.logger.exception("Login failed")
+                error = f"Sign-in error: {exc}"
+
+    form_html = (
+        LOGO
+        + "<form method=post>"
+        + inp("email", "email", "Email")
+        + inp("password", "password", "Password")
+        + '<div class="actions">'
+        + '<button type="submit" name="action" value="login">Log in</button>'
+        + '<button type="submit" name="action" value="otp" class="secondary">Send OTP</button>'
+        + "</div>"
+        + "</form>"
+        + '<div class="links"><a href="/register">Register your school</a></div>'
+    )
+    return page(form_html, error_msg=error, info_msg=info)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    error = ""
+    if request.method == "POST":
+        if not verify_csrf():
+            error = "Session expired. Refresh and try again."
+        else:
+            school_name = request.form.get("school_name", "").strip()
+            email = request.form.get("email", "").strip().lower()
+            password = request.form.get("password", "")
+            if not school_name or not email or len(password) < 6:
+                error = "Enter school name, valid email, and password (6+ chars)."
+            else:
+                try:
+                    ensure_tables()
+                    existing = one("SELECT id FROM users WHERE email=?", email)
+                    if existing:
+                        error = "An account with this email already exists."
+                    else:
+                        otp_id = otp_start(
+                            "register",
+                            email,
+                            {
+                                "school_name": school_name,
+                                "email": email,
+                                "password_hash": generate_password_hash(password),
+                            },
+                        )
+                        return redirect(url_for("otp_verify", otp_id=otp_id))
+                except Exception as exc:
+                    app.logger.exception("Registration failed")
+                    error = f"Registration error: {exc}"
+
+    form_html = (
+        LOGO
+        + "<form method=post>"
+        + inp("school_name", "text", "School Name")
+        + inp("email", "email", "Admin Email")
+        + inp("password", "password", "Password")
+        + '<div class="actions"><button type="submit">Register & Send OTP</button></div>'
+        + "</form>"
+        + '<div class="links"><a href="/">Back to sign in</a></div>'
+    )
+    return page(form_html, error_msg=error)
+
+
+@app.route("/otp/<otp_id>", methods=["GET", "POST"])
+def otp_verify(otp_id: str):
+    entry = PENDING_OTPS.get(otp_id)
+    if not entry or time.time() > entry["exp"]:
+        PENDING_OTPS.pop(otp_id, None)
+        return page(LOGO + '<div class="links"><a href="/">OTP expired — return to sign in</a></div>', error_msg="OTP expired.")
+
+    error = ""
+    if request.method == "POST":
+        if not verify_csrf():
+            error = "Session expired. Refresh and try again."
+        else:
+            code = request.form.get("otp", "").strip()
+            if code != entry["code"]:
+                error = "Invalid OTP code."
+            else:
+                try:
+                    ensure_tables()
+                    PENDING_OTPS.pop(otp_id, None)
+                    if entry["purpose"] == "register":
+                        p = entry["payload"]
+                        school_id, _ = db(
+                            "INSERT INTO schools (name, email) VALUES (?, ?)",
+                            (p["school_name"], p["email"]),
+                            commit=True,
+                        )
+                        uid, _ = db(
+                            "INSERT INTO users (school_id, name, email, password_hash, ver) VALUES (?, ?, ?, ?, 1)",
+                            (school_id, p["school_name"], p["email"], p["password_hash"]),
+                            commit=True,
+                        )
+                        session["uid"] = uid
+                    else:
+                        session["uid"] = entry["payload"]["uid"]
+                    return redirect(url_for("dashboard"))
+                except Exception as exc:
+                    app.logger.exception("OTP verification failed")
+                    error = f"Verification error: {exc}"
+
+    dev_hint = f"<p>Dev OTP: <b>{entry['code']}</b></p>" if DEV_MODE else ""
+    form_html = (
+        LOGO
+        + f"<p>Enter the 6-digit OTP sent to <b>{entry['email']}</b>.</p>"
+        + dev_hint
+        + "<form method=post>"
+        + inp("otp", "text", "6-digit OTP")
+        + '<div class="actions"><button type="submit">Verify OTP</button></div>'
+        + "</form>"
+        + '<div class="links"><a href="/">Cancel</a></div>'
+    )
+    return page(form_html, error_msg=error)
+
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not me():
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+
+@app.get("/dashboard")
+@login_required
+def dashboard():
+    user = me()
+    body = (
+        LOGO
+        + f"<p>Signed in as <b>{user['email']}</b></p>"
+        + '<div class="links"><a href="/logout">Log out</a></div>'
+    )
+    return page(body, info_msg="Database & session active.")
+
+
+@app.get("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
 
 @app.errorhandler(Exception)
-def e_all(e):
-    code = getattr(e, "code", 500)
-    if code in (400, 403, 404):
-        return page("<div class=c>{{err}}</div>", err=str(e)), code
-    traceback.print_exc(file=sys.stderr)
-    sys.stderr.flush()
-    msg = f"{type(e).__name__}: {e}" if DEV else "Internal Server Error — check Render Logs for the database or app traceback."
-    return page("<div class=c><h3>Server Error</h3><p>{{err}}</p></div>", err=msg), 500
+def handle_exception(exc):
+    app.logger.exception("Unhandled exception")
+    return (
+        page(
+            LOGO
+            + "<p>Internal Server Error — check Render Logs for the database or app traceback.</p>"
+            + '<div class="links"><a href="/">Return to sign in</a></div>',
+            error_msg=f"Server Error: {exc}" if DEV_MODE else "Server Error",
+        ),
+        500,
+    )
 
-LOGO = "<div class='c auth'><img class=logo src=/logo><h2>Tech Wing School ERP</h2>"
-def inp(n, t="text", extra="required"):
-    return f"<input name={n} type={t} placeholder='{n.replace('_',' ').title()}' {'step=any' if t=='number' else ''} {extra}>"
-
-@app.route("/", methods=["GET","POST"])
-def login():
-    if request.method == "POST":
-        u = one("SELECT * FROM users WHERE email=?", request.form["email"].lower())
-        if u and cpw(u["password"], request.form["password"]):
-            return otp_start("login", u["id"], u["email"])
-        flash("Wrong email or password")
-    return page(LOGO+"<form method=post>"+inp("email","email")+inp("password","password")+"<button>Send OTP</button></form><a href=/register>Register your school</a></div>")
-
-@app.route("/register", methods=["GET","POST"])
-def register():
-    if request.method == "POST":
-        f = request.form.to_dict()
-        f["email"] = f["email"].lower()
-        if one("SELECT 1 x FROM users WHERE email=?", f["email"]):
-            flash("Email already registered")
-        elif len(f["password"]) < 10:
-            flash("Password needs 10+ characters")
-        else:
-            f["password"] = hpw(f["password"])
-            return otp_start("register", f, f["email"])
-    return page(LOGO+"<form method=post>"+inp("school_name")+inp("name")+inp("email","email")+inp("phone","tel","required pattern='[0-9]{10,15}' title='WhatsApp number with country code'")+inp("password","password")+"<button>Register & Send OTP</button></form><a href=/>Sign in</a></div>")
-
-@app.route("/otp", methods=["GET","POST"])
-def otp():
-    p = PENDING.get(session.get("otp"))
-    if not p or p["exp"] < time.time():
-        flash("OTP expired")
-        return redirect("/")
-    if request.method == "POST":
-        p["tries"] += 1
-        if p["tries"] > 5:
-            PENDING.pop(session["otp"])
-            return redirect("/")
-        if hashlib.sha256(request.form["code"].encode()).hexdigest() == p["h"]:
-            PENDING.pop(session["otp"])
-            d = p["data"]
-            if p["kind"] == "register":
-                sid = add("schools", {"name": d["school_name"]})
-                uid = add("users", {"school_id":sid,"name":d["name"],"email":d["email"],"phone":d["phone"],"password":d["password"],"role":"admin"})
-            else:
-                uid = d
-            u = one("SELECT * FROM users WHERE id=?", uid)
-            session.clear()
-            session.update(uid=u["id"], ver=u["ver"])
-            return redirect("/dashboard")
-        flash("Wrong OTP")
-    return page(LOGO+"<form method=post>"+inp("code")+"<button>Verify</button></form></div>")
-
-@app.route("/logout")
-def logout(): session.clear(); return redirect("/")
-
-@app.post("/session")
-def setsession():
-    need()
-    if request.form["s"] in SESSIONS:
-        session["s"] = request.form["s"]
-    return redirect("/dashboard")
-
-def rows(t, u): return q(f"SELECT * FROM {t} WHERE school_id=? AND academic_session=? ORDER BY id DESC", u["school_id"], cur())
-def base(u): return {"school_id": u["school_id"], "academic_session": cur()}
-TBL = """<div class=c><table><tr>{% for k in cols %}<th>{{k}}{% endfor %}</tr>{% for r in data %}<tr>{% for k in cols %}<td>{{r[k]}}{% endfor %}</tr>{% endfor %}</table></div>"""
-def table(data):
-    cols = [k for k in (data[0] if data else {}) if k not in ("school_id","photo","selfie_in","selfie_out","aadhaar_ref","academic_session")]
-    return render_template_string(TBL, cols=cols, data=data)
-
-@app.route("/dashboard")
-def dashboard():
-    u = need()
-    s = one("SELECT * FROM schools WHERE id=?", u["school_id"])
-    def total(t, col="amount"): return one(f"SELECT COALESCE(SUM({col}),0) v FROM {t} WHERE school_id=? AND academic_session=?", u["school_id"], cur())["v"]
-    st = {}
-    if u["role"] in ROLES[:3]:
-        st = {"fees_collected": total("fees"), "bank_deposits": total("deposits"), "expenses": total("expenses"),
-              "advance_loans": total("loans"), "salary_bills": total("salary_bills","net_payable")}
-        st["total_income"] = st["fees_collected"] + (st["bank_deposits"] if s["deposits_as_income"] else 0)
-        st["total_expenditure"] = st["expenses"] + st["advance_loans"] + st["salary_bills"]
-        st["net_balance"] = st["total_income"] - st["total_expenditure"]
-    return page("<div class=c><img class=logo src=/logo><h2>{{s.name}}</h2>{{s.address}}<p>Session {{cur}}</p>{% for k,v in st.items() %}<p>{{k}}: <b>₹{{'%.2f'|format(v)}}</b></p>{% endfor %}</div>", s=s, st=st)
-
-# ---------- students, income, expenses, loans ----------
-SIMPLE = {"students": "adm_no name class_name roll_no father_name dob:date address phone:tel aadhaar:text",
-          "fees": "date:date adm_no receipt_no mode amount:number", "deposits": "date:date bank_name amount:number",
-          "expenses": "date:date category amount:number", "loans": "date:date staff_id:number amount:number"}
-
-@app.route("/<any(students,fees,deposits,expenses,loans):mod>", methods=["GET","POST"])
-def simple(mod):
-    u = need(*[r for p,l,r in MENU if p == mod][0])
-    fields = [(x.split(":")+["text"])[:2] for x in SIMPLE[mod].split()]
-    if request.method == "POST":
-        if mod == "students" and u["role"] not in ("admin","principal"): abort(403)
-        d = {**base(u), **{n: request.form[n] for n,t in fields}}
-        if "amount" in d and float(d["amount"]) <= 0: abort(400)
-        if mod == "students":
-            a = d.pop("aadhaar")
-            if not (a.isdigit() and len(a) == 12): abort(400, "Aadhaar must be 12 digits")
-            d.update(aadhaar_masked="XXXX-XXXX-"+a[-4:], photo=request.form["photo"])
-        if mod == "loans":
-            if not one("SELECT id FROM staff WHERE id=? AND school_id=? AND academic_session=?", d["staff_id"], u["school_id"], cur()): abort(400, "Unknown staff ID")
-            q("UPDATE staff SET advance_loan_balance=advance_loan_balance+? WHERE id=?", float(d["amount"]), d["staff_id"])
-        add(mod, d)
-        return redirect("/"+mod)
-    form = "".join(inp(n,t) for n,t in fields)
-    if mod == "students":
-        form += "Photo <input type=file accept=image/* data-img=photo><input type=hidden name=photo>"
-    return page(f"<div class=c><h3>{mod.title()}</h3><form method=post>{form}<button>Save</button></form></div>", table(rows(mod,u)))
-
-# ---------- staff with Aadhaar OTP ----------
-PAY = "basic_pay da_amt allowances increment_amt special_allow transport_allow epf_employee"
-TXT = "designation qualification bank_name account_no ifsc epf_no"
-@app.route("/staff", methods=["GET","POST"])
-def staff():
-    u = need("admin","principal","accountant")
-    f = request.form
-    if request.method == "POST":
-        if u["role"] == "accountant": abort(403)
-        if "otp" in f:
-            p = PENDING.get(session.get("kyc"))
-            if not p or p["exp"] < time.time() or p["tries"] >= 5: abort(400, "Verification expired")
-            p["tries"] += 1
-            if not aadhaar_api("verify", {"ref":p["ref"], "otp":f["otp"]}).get("verified"): abort(400, "Aadhaar OTP failed")
-            d = p["data"]
-            uid = add("users", d.pop("user"))
-            add("staff", {**d, "user_id":uid})
-            PENDING.pop(session["kyc"])
-            flash("Aadhaar verified and staff saved")
-            return redirect("/staff")
-        a, email, role = f["aadhaar"], f["email"].lower(), f["role"]
-        if not (a.isdigit() and len(a) == 12 and f["photo"]): abort(400, "12-digit Aadhaar and photo are required")
-        if role not in ROLES[1:]: abort(400)
-        if one("SELECT 1 x FROM users WHERE email=?", email): abort(400, "Email already used")
-        ref = aadhaar_api("send", {"aadhaar": a})["ref"]
-        d = {**base(u), "name":f["name"], "role":role, "photo":f["photo"], "aadhaar_masked":"XXXX-XXXX-"+a[-4:], "aadhaar_ref":ref,
-             **{k:f[k] for k in TXT.split()}, **{k:float(f[k] or 0) for k in PAY.split()},
-             "user":{"school_id":u["school_id"],"name":f["name"],"email":email,"phone":f["phone"],"password":hpw(f["password"]),"role":role}}
-        t = session["kyc"] = secrets.token_urlsafe(16)
-        PENDING[t] = {"data":d,"ref":ref,"exp":time.time()+300,"tries":0}
-        return page("<div class=c><form method=post>Aadhaar OTP "+inp("otp")+"<button>Verify & save</button></form></div>")
-    form = inp("name")+inp("email","email")+inp("phone","tel")+inp("password","password","required minlength=10")
-    form += "<select name=role>" + "".join(f"<option>{r}</option>" for r in ROLES[1:]) + "</select>"
-    form += inp("aadhaar","text","required pattern='[0-9]{12}'") + "".join(inp(k,"text","") for k in TXT.split()) + "".join(inp(k,"number","") for k in PAY.split())
-    form += "Photo <input type=file accept=image/* data-img=photo required><input type=hidden name=photo>"
-    return page(f"<div class=c><h3>Staff registration</h3><form method=post>{form}<button>Send Aadhaar OTP</button></form></div>", table(rows("staff",u)))
-
-# ---------- salary ----------
-SHEET = """<div class=c style="text-align:center"><h2>PAY BILL OF {{title}}</h2><h3>{{s.name}}, {{s.address}}<br>FOR THE MONTH OF {{m}}</h3><table>
-<tr>{% for h in ['Sl','Name','Designation','Bill No','Basic','DA','Sub Total','Allow.','Incre.','Special','Tr. Allow','Total','Extra','Absent days','Absent amt','Other ded.','Grand Total','EPF Emp.','Loan','Payable','Remarks'] %}<th>{{h}}{% endfor %}</tr>
-{% for b in data %}<tr><td>{{loop.index}}<td>{{b.name}}<td>{{b.designation}}<td>{{b.bill_no}}<td>{{b.basic_pay}}<td>{{b.da_amt}}<td>{{b.basic_pay+b.da_amt}}<td>{{b.allowances}}<td>{{b.increment_amt}}<td>{{b.special_allow}}<td>{{b.transport_allow}}<td>{{b.gross}}<td>{{b.extra_class_pay}}<td>{{b.absent_days}}<td>{{b.absent_deduction}}<td>{{b.other_deduction}}<td>{{'%.2f'|format(b.gross+b.extra_class_pay-b.absent_deduction-b.other_deduction)}}<td>{{b.epf_employee}}<td>{{b.advance_loan_deduction}}<td><b>{{b.net_payable}}</b><td>{% endfor %}
-<tr><th colspan=19>Total payable<th>{{'%.2f'|format(data|sum(attribute='net_payable'))}}<th></table><br><br><br><table><tr><td>Prepared &amp; checked by<td>Vice Principal / Principal<br>{{s.principal}}<td>Sanctioned by Secretary/Chairman</table></div>"""
-
-@app.route("/salary", methods=["GET","POST"])
-def salary():
-    u = need("admin","principal","accountant")
-    s = one("SELECT * FROM schools WHERE id=?", u["school_id"])
-    f = request.form
-    if request.method == "POST":
-        st = one("SELECT * FROM staff WHERE id=? AND school_id=? AND academic_session=?", f["staff_id"], u["school_id"], cur()) or abort(404)
-        days, absent = int(f["days_in_month"]), float(f["absent_days"] or 0)
-        extra, rate, other = (float(f[k] or 0) for k in ("extra_classes","extra_class_rate","other_deduction"))
-        if not (1 <= days <= 31 and 0 <= absent <= days and min(extra,rate,other) >= 0): abort(400, "Check the numbers")
-        if one("SELECT 1 x FROM salary_bills WHERE staff_id=? AND month=? AND academic_session=?", st["id"], f["month"], cur()): abort(400, "Bill already exists for this month")
-        parts = {k: st[k] for k in PAY.split()[:6]}
-        gross = sum(parts.values())
-        per_day = gross/days
-        ded = round(per_day*absent, 2)
-        xp = round(extra*rate, 2)
-        pre = max(0, round(gross-ded+xp-other-st["epf_employee"], 2))
-        loan = min(st["advance_loan_balance"], pre)
-        add("salary_bills", {**base(u), "staff_id":st["id"], "bill_no":f.get("bill_no",""), "month":f["month"], "days_in_month":days,
-            "absent_days":absent, "extra_classes":extra, "extra_class_rate":rate, "other_deduction":other, **parts, "gross":gross,
-            "per_day":round(per_day,2), "absent_deduction":ded, "extra_class_pay":xp, "epf_employee":st["epf_employee"],
-            "advance_loan_deduction":loan, "net_payable":round(pre-loan,2)})
-        q("UPDATE staff SET advance_loan_balance=advance_loan_balance-? WHERE id=?", loan, st["id"])
-        return redirect("/salary?month="+f["month"])
-    m = request.args.get("month", dt.date.today().strftime("%Y-%m"))
-    kind = request.args.get("type","teaching")
-    form = (f"<div class='c np'><form method=post><select name=staff_id>{{% for x in people %}}<option value={{{{x.id}}}}>{{{{x.name}}}}</option>{{% endfor %}}</select>{inp('bill_no','text','')}<input type=month name=month value='{{{{m}}}}' required>"
-            f"Days<input name=days_in_month type=number value={s['month_days']}>{inp('absent_days','number','')}{inp('extra_classes','number','')}Rate ₹<input name=extra_class_rate type=number step=any value={s['extra_rate']}>{inp('other_deduction','number','')}<button>Calculate & save</button></form>"
-            "<form><input type=month name=month><select name=type><option>teaching</option><option>non-teaching</option></select><button>View sheet</button></form><button onclick=print()>Print</button></div>")
-    op = "=" if kind == "non-teaching" else "!="
-    data = q(f"SELECT b.*,s.name,s.designation FROM salary_bills b JOIN staff s ON s.id=b.staff_id WHERE b.school_id=? AND b.academic_session=? AND b.month=? AND s.role{op}'nonteaching'", u["school_id"], cur(), m)
-    return page(form+SHEET, people=rows("staff",u), s=s, m=m, data=data, title="NON-TEACHING STAFF" if op=="=" else "TEACHING STAFF")
-
-# ---------- attendance ----------
-CAM = """<div class=c style="text-align:center"><video id=v autoplay playsinline muted></video><p id=g>Waiting for GPS</p><button onclick=start()>Enable camera & GPS</button>
-<form method=post id=f><input type=hidden name=gps><input type=hidden name=selfie><button name=act value=in>Punch In</button><button name=act value=out>Punch Out</button></form></div>
-<script>async function start(){v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}});navigator.geolocation.getCurrentPosition(p=>{f.gps.value=p.coords.latitude+','+p.coords.longitude;g.textContent=f.gps.value})}
-f.onsubmit=e=>{if(!v.videoWidth||!f.gps.value){e.preventDefault();return alert('Enable camera and GPS first')}let c=document.createElement('canvas');c.width=240;c.height=320;c.getContext('2d').drawImage(v,0,0,240,320);f.selfie.value=c.toDataURL('image/jpeg',.6)}</script>"""
-
-@app.route("/attendance", methods=["GET","POST"])
-def attendance():
-    u = need()
-    st = one("SELECT * FROM staff WHERE user_id=? AND academic_session=?", u["id"], cur())
-    now = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
-    day, f = now.date().isoformat(), request.form
-    if request.method == "POST":
-        if f["act"] == "absent":
-            if u["role"] not in ("admin","principal"): abort(403)
-            if not one("SELECT 1 x FROM staff WHERE id=? AND school_id=? AND academic_session=?", f["staff_id"], u["school_id"], cur()): abort(404)
-            if not one("SELECT 1 x FROM attendance WHERE staff_id=? AND date=?", f["staff_id"], f["date"]):
-                add("attendance", {**base(u), "staff_id":f["staff_id"], "date":f["date"], "status":"Absent"})
-        else:
-            if u["role"] not in PUNCHERS or not st: abort(403, "No staff record for this session")
-            if not (f["gps"] and f["selfie"].startswith("data:image/jpeg")): abort(400)
-            r = one("SELECT * FROM attendance WHERE staff_id=? AND date=?", st["id"], day)
-            label = now.strftime("%I:%M %p")
-            if f["act"] == "in" and not r:
-                add("attendance", {**base(u),"staff_id":st["id"],"date":day,"status":"Present","punch_in_label":label,"gps_in":f["gps"],"selfie_in":f["selfie"]})
-            elif f["act"] == "out" and r and r["status"] == "Present" and not r["punch_out_label"]:
-                q("UPDATE attendance SET punch_out_label=?,gps_out=?,selfie_out=? WHERE id=?", label, f["gps"], f["selfie"], r["id"])
-            else:
-                flash("Punch not allowed (already done, or no punch in)")
-        return redirect("/attendance")
-    boss = u["role"] in ("admin","principal")
-    data = rows("attendance",u) if boss else [r for r in rows("attendance",u) if st and r["staff_id"] == st["id"]]
-    summ = {}
-    for r in data:
-        x = summ.setdefault(r["staff_id"], {"staff_id":r["staff_id"],"present_days":0,"absent_days":0})
-        x["present_days" if r["status"]=="Present" else "absent_days"] += 1
-    body = CAM if u["role"] in PUNCHERS else ""
-    if boss:
-        body += f"<div class=c><form method=post>Mark absent {inp('staff_id','number')}<input type=date name=date value={day}><button name=act value=absent>Save</button></form></div>"
-    tail = table(list(summ.values())) + table(data)
-    tail += render_template_string("<div class=c>{% for r in data if r.selfie_in %}<img class=shot style='width:90px;height:125px' src='{{r.selfie_in}}'>{% endfor %}</div>", data=data[:8])
-    return page(body, tail)
-
-# ---------- exams, cards, messages ----------
-@app.route("/exams", methods=["GET","POST"])
-def exams():
-    u = need("admin","principal","teacher")
-    f = request.form
-    if request.method == "POST":
-        d = dt.date.fromisoformat(f["start_date"])
-        for sub in filter(None, map(str.strip, f["subjects"].split(","))):
-            if d.weekday() == 6: d += dt.timedelta(1)
-            add("exams", {**base(u),"exam_name":f["exam_name"],"class_name":f["class_name"],"subject":sub,"date":d.isoformat(),"time":f["time"]})
-            d += dt.timedelta(1)
-        return redirect("/exams")
-    return page("<div class='c np'><h3>Time-table generator</h3><form method=post>"+inp("exam_name")+inp("class_name")+inp("start_date","date")+inp("time","time")+inp("subjects")+"<small>comma separated; Sundays skipped</small><button>Generate</button></form><button onclick=print()>Print</button></div>", table(rows("exams",u)))
-
-CARDS = """<div class=np><a href=?type=id>School ID cards</a> | <a href=?type=admit>Admit cards</a> <button onclick=print()>Print</button></div>
-{% for x in data %}<div class=id><h3>{{s.name}}</h3><small>{{s.address}}</small><br>{% if x.photo %}<img src="{{x.photo}}">{% endif %}<h3>{{x.name}}</h3><b>CLASS {{x.class_name}}</b><p>Roll No: {{x.roll_no}}<br>Father: {{x.father_name}}
-{% if kind=='admit' %}<br>Adm No: {{x.adm_no}}</p><table>{% for e in ex if e.class_name==x.class_name %}<tr><td>{{e.exam_name}}<td>{{e.subject}}<td>{{e.date}} {{e.time}}{% endfor %}</table>{% else %}<br>Address: {{x.address}}<br>Phone: {{x.phone}}</p>{% endif %}<p>{{s.principal}}<br>Principal</p></div>{% endfor %}"""
-@app.route("/cards")
-def cards():
-    u = need("admin","principal","teacher")
-    return page(CARDS, s=one("SELECT * FROM schools WHERE id=?", u["school_id"]), data=rows("students",u), ex=rows("exams",u)[::-1], kind=request.args.get("type","id"))
-
-@app.route("/comms", methods=["GET","POST"])
-def comms():
-    u = need("admin","principal","teacher")
-    if request.method == "POST":
-        f = request.form
-        if f["channel"] == "email":
-            mail(f["to"], "School notice", f["message"])
-            flash("Email sent")
-        else:
-            link = whatsapp(f["to"], f["message"])
-            if link: return redirect(link)
-            flash("WhatsApp accepted the message")
-        return redirect("/comms")
-    ex = "\n".join(f"{e['class_name']}: {e['subject']} {e['date']} {e['time']}" for e in rows("exams",u)[::-1])
-    return page("<div class=c><h3>Notice / exam notification</h3><form method=post><select name=channel><option>whatsapp</option><option>email</option></select>"+inp("to")+"<textarea name=message rows=8 cols=35>{{ex}}</textarea><button>Send</button></form></div>", ex=ex)
-
-# ---------- settings and backup ----------
-@app.route("/settings", methods=["GET","POST"])
-def settings():
-    u = need()
-    f = request.form
-    if request.method == "POST":
-        if f["act"] == "school":
-            need("admin","principal")
-            q("UPDATE schools SET name=?,address=?,principal=?,extra_rate=?,month_days=?,deposits_as_income=? WHERE id=?",
-              f["name"], f["address"], f["principal"], float(f["extra_rate"]), int(f["month_days"]), int(f["dai"]), u["school_id"])
-        elif f["act"] == "password" and cpw(u["password"], f["old"]) and len(f["new"]) >= 10:
-            q("UPDATE users SET password=?,ver=ver+1 WHERE id=?", hpw(f["new"]), u["id"])
-        elif f["act"] == "revoke":
-            q("UPDATE users SET ver=ver+1 WHERE id=?", u["id"])
-        else:
-            flash("Not changed")
-        return redirect("/settings")
-    body = """{% if u.role in ['admin','principal'] %}<div class=c><h3>School</h3><form method=post>Name<input name=name value="{{s.name}}"> Address<input name=address value="{{s.address}}"> Principal<input name=principal value="{{s.principal}}">
-Extra class ₹<input name=extra_rate value="{{s.extra_rate}}"> Days<input name=month_days value="{{s.month_days}}"> Count deposits as income<select name=dai><option value=0>No</option><option value=1 {{'selected' if s.deposits_as_income}}>Yes</option></select><button name=act value=school>Save</button></form></div>{% endif %}
-<div class=c><form method=post><input type=password name=old placeholder="Old password"><input type=password name=new placeholder="New password"><button name=act value=password>Change password</button><button name=act value=revoke>Sign out all devices</button></form></div>"""
-    return page(body, s=one("SELECT * FROM schools WHERE id=?", u["school_id"]))
-
-@app.route("/backup", methods=["GET","POST"])
-def backup():
-    u = need("admin")
-    sid = u["school_id"]
-    if request.method == "POST":
-        if request.form["act"] == "create":
-            data = {t: q(f"SELECT * FROM {t} WHERE school_id=?", sid) for t in TABLES}
-            add("backups", {"school_id":sid, "created":dt.datetime.now().isoformat(" ","seconds"), "data":json.dumps(data)})
-        else:
-            b = one("SELECT data FROM backups WHERE id=? AND school_id=?", request.form["id"], sid) or abort(404)
-            for t, items in json.loads(b["data"]).items():
-                if t not in TABLES: continue
-                q(f"DELETE FROM {t} WHERE school_id=?", sid)
-                for r in items: add(t, r)
-            flash("Restored")
-        return redirect("/backup")
-    body = """<div class=c><form method=post><button name=act value=create>Create JSON snapshot</button></form>{% for b in bs %}<form method=post>{{b.created}} <input type=hidden name=id value={{b.id}}><button name=act value=restore>Restore</button> <a href=/export/json/{{b.id}}>Download</a></form>{% endfor %}
-<p>CSV: {% for t in tables %}<a href=/export/csv/{{t}}>{{t}}</a> {% endfor %}</p></div>"""
-    return page(body, bs=q("SELECT id,created FROM backups WHERE school_id=? ORDER BY id DESC", sid), tables=TABLES)
-
-@app.route("/export/<kind>/<name>")
-def export(kind, name):
-    u = need("admin")
-    if kind == "json":
-        b = one("SELECT data FROM backups WHERE id=? AND school_id=?", name, u["school_id"]) or abort(404)
-        out = b["data"]
-    else:
-        if name not in TABLES: abort(404)
-        data = rows(name,u)
-        buf = io.StringIO()
-        if data:
-            w = csv.DictWriter(buf, data[0])
-            w.writeheader()
-            w.writerows({k: "'"+v if isinstance(v,str) and v[:1] in "=+-@" and v else v for k,v in r.items()} for r in data)
-        out = buf.getvalue()
-    return Response(out, mimetype="text/plain", headers={"Content-Disposition": f"attachment; filename={kind}-{name}.{kind}"})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000)
+    app.run(host="0.0.0.0", port=int(E("PORT", "10000")))
