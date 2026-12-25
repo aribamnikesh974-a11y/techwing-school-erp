@@ -1,7 +1,7 @@
 import os, io, csv, json, re, ssl, sys, time, secrets, hashlib, smtplib, traceback, datetime as dt, sqlite3, requests
 from email.message import EmailMessage
 from urllib.parse import quote
-from flask import Flask, request, session, redirect, abort, flash, render_template_string, Response
+from flask import Flask, request, session, redirect, abort, flash, render_template_string, Response, send_from_directory
 from werkzeug.security import generate_password_hash as hpw, check_password_hash as cpw
 
 try:
@@ -21,6 +21,17 @@ ROLES = ["admin", "principal", "accountant", "teacher", "nonteaching"]
 PUNCHERS = ("teacher", "nonteaching", "principal")
 TABLES = ["students", "staff", "deposits", "fees", "expenses", "loans", "attendance", "salary_bills", "exams", "backups"]
 PENDING = {}
+
+LOGO_FILE = "55691-removebg-preview.png"
+
+@app.get("/logo")
+def logo_file():
+    if os.path.exists(LOGO_FILE):
+        return send_from_directory(".", LOGO_FILE)
+    static_logo = os.path.join("static", LOGO_FILE)
+    if os.path.exists(static_logo):
+        return send_from_directory("static", LOGO_FILE)
+    abort(404)
 
 # ---------- database: TiDB Cloud -> Cloudflare D1 -> SQLite ----------
 def _use_tidb():
@@ -143,14 +154,15 @@ def whatsapp(to, text):
 
 # ---------- layout, auth ----------
 BASE = """<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Tech Wing School ERP</title>
-<style>body{font:15px system-ui;margin:0;background:#f1f4f9;color:#132238}nav{background:#0c2140;padding:8px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+<style>body{font:15px system-ui;margin:0;background:#0b5d66;color:#132238}nav{background:#063940;padding:8px;display:flex;flex-wrap:wrap;gap:4px;align-items:center}
 nav a{color:#fff;text-decoration:none;padding:7px}main{padding:12px;overflow-x:auto}.c{background:#fff;border-radius:12px;padding:14px;margin:0 auto 12px}
-.auth{max-width:380px;text-align:center}input,select,textarea,button{font:inherit;padding:9px;margin:3px;border:1px solid #bcd;border-radius:8px;max-width:100%}
-button{background:#1d4ed8;color:#fff}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid #ccd;padding:4px}
-.logo{width:150px}video,.shot{width:min(300px,85vw);height:420px;object-fit:cover;border-radius:50%;background:#111;border:5px solid #1d4ed8}
+.auth{max-width:380px;text-align:center;background:#d8f5f2;border:1px solid #7fd4cd;box-shadow:0 10px 28px rgba(0,0,0,.22)}
+input,select,textarea,button{font:inherit;padding:9px;margin:3px;border:1px solid #7bb8b5;border-radius:8px;max-width:100%;background:#fff}
+button{background:#0f766e;color:#fff;border:none;cursor:pointer}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border:1px solid #ccd;padding:4px}
+.logo{width:150px;height:auto;object-fit:contain}video,.shot{width:min(300px,85vw);height:420px;object-fit:cover;border-radius:50%;background:#111;border:5px solid #1d4ed8}
 .id{width:280px;border-left:14px solid #15539b;border-bottom:18px solid #15539b;background:#fff;text-align:center;padding:10px;display:inline-block;margin:6px}
 .id img{width:110px;height:130px;object-fit:cover}@media print{nav,.np,button{display:none}@page{size:landscape}}</style>
-{% if u %}<nav><img src=/static/55691-removebg-preview.png height=34>{% for p,l in menu %}<a href="/{{p}}">{{l}}</a>{% endfor %}
+{% if u %}<nav><img src=/logo height=34>{% for p,l in menu %}<a href="/{{p}}">{{l}}</a>{% endfor %}
 <form action=/session method=post><input type=hidden name=csrf value="{{csrf}}"><select name=s onchange=this.form.submit()>{% for s in sessions %}<option {{'selected' if s==cur}}>{{s}}</option>{% endfor %}</select></form><a href=/logout>Sign out</a></nav>{% endif %}
 <main>{% for m in get_flashed_messages() %}<div class=c>{{m}}</div>{% endfor %}BODY</main>
 <script>document.querySelectorAll('form[method=post]').forEach(f=>{if(!f.csrf)f.insertAdjacentHTML('beforeend','<input type=hidden name=csrf value="{{csrf}}">')});
@@ -203,7 +215,7 @@ def e_all(e):
     msg = f"{type(e).__name__}: {e}" if DEV else "Internal Server Error — check Render Logs for the database or app traceback."
     return page("<div class=c><h3>Server Error</h3><p>{{err}}</p></div>", err=msg), 500
 
-LOGO = "<div class='c auth'><img class=logo src=/static/55691-removebg-preview.png><h2>Tech Wing School ERP</h2>"
+LOGO = "<div class='c auth'><img class=logo src=/logo><h2>Tech Wing School ERP</h2>"
 def inp(n, t="text", extra="required"):
     return f"<input name={n} type={t} placeholder='{n.replace('_',' ').title()}' {'step=any' if t=='number' else ''} {extra}>"
 
@@ -285,7 +297,7 @@ def dashboard():
         st["total_income"] = st["fees_collected"] + (st["bank_deposits"] if s["deposits_as_income"] else 0)
         st["total_expenditure"] = st["expenses"] + st["advance_loans"] + st["salary_bills"]
         st["net_balance"] = st["total_income"] - st["total_expenditure"]
-    return page("<div class=c><img class=logo src=/static/55691-removebg-preview.png><h2>{{s.name}}</h2>{{s.address}}<p>Session {{cur}}</p>{% for k,v in st.items() %}<p>{{k}}: <b>₹{{'%.2f'|format(v)}}</b></p>{% endfor %}</div>", s=s, st=st)
+    return page("<div class=c><img class=logo src=/logo><h2>{{s.name}}</h2>{{s.address}}<p>Session {{cur}}</p>{% for k,v in st.items() %}<p>{{k}}: <b>₹{{'%.2f'|format(v)}}</b></p>{% endfor %}</div>", s=s, st=st)
 
 # ---------- students, income, expenses, loans ----------
 SIMPLE = {"students": "adm_no name class_name roll_no father_name dob:date address phone:tel aadhaar:text",
