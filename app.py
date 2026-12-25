@@ -1,8 +1,15 @@
-import os, io, csv, json, time, secrets, hashlib, smtplib, datetime as dt, sqlite3, requests
+import os, io, csv, json, re, ssl, time, secrets, hashlib, smtplib, datetime as dt, sqlite3, requests
 from email.message import EmailMessage
 from urllib.parse import quote
 from flask import Flask, request, session, redirect, abort, flash, render_template_string, Response
 from werkzeug.security import generate_password_hash as hpw, check_password_hash as cpw
+
+try:
+    import pymysql
+    from pymysql.cursors import DictCursor
+except ImportError:
+    pymysql = None
+    DictCursor = None
 
 E = os.environ.get
 DEV = E("DEV_MODE") == "1"
@@ -12,11 +19,56 @@ app.config.update(MAX_CONTENT_LENGTH=5_000_000, SESSION_COOKIE_SAMESITE="Lax", S
 SESSIONS = [f"{y}-{str(y+1)[2:]}" for y in range(2027, 2032)]
 ROLES = ["admin", "principal", "accountant", "teacher", "nonteaching"]
 PUNCHERS = ("teacher", "nonteaching", "principal")
-TABLES = ["students", "staff", "deposits", "fees", "expenses", "loans", "attendance", "salary_bills", "exams"]
+TABLES = ["students", "staff", "deposits", "fees", "expenses", "loans", "attendance", "salary_bills", "exams", "backups"]
 PENDING = {}
 
-# ---------- database: Cloudflare D1 if configured, else SQLite ----------
+# ---------- database: TiDB Cloud -> Cloudflare D1 -> SQLite ----------
+def _use_tidb():
+    return bool(E("TIDB_HOST"))
+
+def _tidb_ssl_context():
+    ca = (E("TIDB_CA_PATH") or "").strip()
+    ctx = ssl.create_default_context(cafile=ca) if (ca and os.path.exists(ca)) else ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+def _adapt_sql_mysql(sql):
+    s = re.sub(r"\bINSERT\s+OR\s+IGNORE\s+INTO\b", "INSERT IGNORE INTO", sql, flags=re.IGNORECASE)
+    s = re.sub(r"\bINSERT\s+OR\s+REPLACE\s+INTO\b", "REPLACE INTO", s, flags=re.IGNORECASE)
+    return s.replace("?", "%s")
+
 def db(sql, p=()):
+    if _use_tidb():
+        if pymysql is None:
+            raise RuntimeError("PyMySQL is not installed. Add PyMySQL and cryptography to requirements.txt.")
+        conn = pymysql.connect(
+            host=E("TIDB_HOST").strip(),
+            port=int((E("TIDB_PORT") or "4000").strip()),
+            user=E("TIDB_USER").strip(),
+            password=E("TIDB_PASSWORD") or "",
+            database=(E("TIDB_DB") or "techwings_erp").strip(),
+            charset="utf8mb4",
+            cursorclass=DictCursor,
+            autocommit=False,
+            ssl=_tidb_ssl_context(),
+            connect_timeout=15,
+            read_timeout=30,
+            write_timeout=30,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_adapt_sql_mysql(sql), tuple(p))
+                rows_out = cur.fetchall() if cur.description else []
+                last_id = cur.lastrowid
+            conn.commit()
+            return [dict(x) for x in rows_out], last_id
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     if E("D1_DATABASE_ID"):
         url = f"https://api.cloudflare.com/client/v4/accounts/{E('CF_ACCOUNT_ID')}/d1/database/{E('D1_DATABASE_ID')}/query"
         j = requests.post(url, headers={"Authorization": "Bearer " + E("CF_API_TOKEN")},
@@ -24,16 +76,21 @@ def db(sql, p=()):
         if not j["success"]: raise RuntimeError(j["errors"])
         r = j["result"][0]
         return r["results"], r["meta"].get("last_row_id")
+
     c = sqlite3.connect("erp.db"); c.row_factory = sqlite3.Row
     with c:
         cur = c.execute(sql, p)
-        out = [dict(x) for x in cur.fetchall()], cur.lastrowid
-    c.close(); return out
+        out = [dict(x) for x in cur.fetchall()] if cur.description else []
+        last_id = cur.lastrowid
+    c.close(); return out, last_id
+
 def q(sql, *p): return db(sql, p)[0]
 def one(sql, *p): return (q(sql, *p) or [None])[0]
 def add(table, d):
-    return db(f"INSERT INTO {table}({','.join(d)}) VALUES({','.join('?'*len(d))})", list(d.values()))[1]
-if not E("D1_DATABASE_ID"):
+    ph = "%s" if _use_tidb() else "?"
+    return db(f"INSERT INTO {table}({','.join(d)}) VALUES({','.join([ph]*len(d))})", list(d.values()))[1]
+
+if not _use_tidb() and not E("D1_DATABASE_ID") and os.path.exists("schema.sql"):
     with sqlite3.connect("erp.db") as c: c.executescript(open("schema.sql").read())
 
 # ---------- OTP, email, WhatsApp ----------
@@ -145,8 +202,10 @@ def otp():
             PENDING.pop(session["otp"]); d = p["data"]
             if p["kind"] == "register":
                 sid = add("schools", {"name": d["school_name"]})
-                d = add("users", {"school_id":sid,"name":d["name"],"email":d["email"],"phone":d["phone"],"password":d["password"],"role":"admin"})
-            u = one("SELECT * FROM users WHERE id=?", d)
+                uid = add("users", {"school_id":sid,"name":d["name"],"email":d["email"],"phone":d["phone"],"password":d["password"],"role":"admin"})
+            else:
+                uid = d
+            u = one("SELECT * FROM users WHERE id=?", uid)
             session.clear(); session.update(uid=u["id"], ver=u["ver"]); return redirect("/dashboard")
         flash("Wrong OTP")
     return page(LOGO+"<form method=post>"+inp("code")+"<button>Verify</button></form></div>")
