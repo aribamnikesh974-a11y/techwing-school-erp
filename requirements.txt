@@ -1,2 +1,4 @@
-flask
-requests
+Flask
+gunicorn
+PyMySQL
+cryptography
