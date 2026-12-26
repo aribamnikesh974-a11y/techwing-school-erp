@@ -143,11 +143,15 @@ def register():
     r = otp_row(email, 'register', d.get('otp', ''))
     if r['used'] != 1:
         fail('Verify the OTP first')
-    db().execute('INSERT INTO users(school_id,username,email,phone,password_hash,role) VALUES(?,?,?,?,?,?)',
-                 (school_id, d['username'], email, d['code'] + d['phone'], generate_password_hash(d['password']), d['role']))
+    db().execute('BEGIN IMMEDIATE')
+    first_admin = d['role'] == 'Admin' and not db().execute(
+        "SELECT 1 FROM users WHERE school_id=? AND role='Admin' AND status='active'", (school_id,)).fetchone()
+    status = 'active' if first_admin else 'pending'
+    db().execute('INSERT INTO users(school_id,username,email,phone,password_hash,role,status) VALUES(?,?,?,?,?,?,?)',
+                 (school_id, d['username'], email, d['code'] + d['phone'], generate_password_hash(d['password']), d['role'], status))
     mark(r, 2)
     db().commit()
-    return jsonify(ok=True)
+    return jsonify(status=status)
 
 @app.post('/api/login')
 def login():
