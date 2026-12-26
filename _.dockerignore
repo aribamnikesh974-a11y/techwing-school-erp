@@ -1,7 +1,0 @@
-.git
-node_modules
-src
-erp.db
-.env
-__pycache__
-wrangler.jsonc
