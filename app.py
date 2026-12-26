@@ -12,6 +12,9 @@ from flask import Flask, flash, redirect, render_template_string, request, sessi
 from werkzeug.security import generate_password_hash
 
 
+app = Flask(__name__)
+app.secret_key = os.environ.get("SECRET_KEY") or os.urandom(32).hex()
+
 def _slugify_tenant(school_name: str, email: str) -> str:
     base = re.sub(r"[^a-z0-9]+", "-", school_name.strip().lower()).strip("-")
     if not base:
@@ -179,3 +182,13 @@ def register():
         return redirect(url_for("verify_otp"))
 
     return render_template_string(REGISTER_HTML, form={})
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    return redirect(url_for("register"))
+
+
+@app.route("/verify-otp", methods=["GET", "POST"])
+def verify_otp():
+    return redirect(url_for("register"))
