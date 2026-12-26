@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tech Wings School ERP</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+</head>
+<body>
+<main>
+  <img src="55691-removebg-preview.png" alt="Tech Wings logo">
+  <h1>Tech Wings School ERP</h1>
+  <p id="msg" role="status"></p>
+
+  <form id="login">
+    <label>Username or email<input name="identifier" required autocomplete="username"></label>
+    <label>Password<input name="password" type="password" required autocomplete="current-password"></label>
+    <div class="cf-turnstile" data-sitekey="YOUR_TURNSTILE_SITE_KEY"></div>
+    <button type="button" class="alt send">Send OTP</button>
+    <label>OTP<input name="otp" inputmode="numeric" maxlength="6" required></label>
+    <button type="button" class="alt verify">Verify OTP</button>
+    <button class="go" disabled>Log in</button>
+    <button type="button" class="link swap">New user? Register</button>
+  </form>
+
+  <form id="register" hidden>
+    <label>School code<input name="school_code" required></label>
+    <label>Role<select name="role"><option>Teacher</option><option>Accountant</option><option>Principal</option><option>Admin</option></select></label>
+    <label>Username<input name="username" required></label>
+    <label>Email<input name="email" type="email" required></label>
+    <label>Phone<span class="phone">
+      <select name="code" aria-label="Country code"><option>+91</option><option>+977</option><option>+880</option><option>+975</option><option>+971</option><option>+1</option><option>+44</option></select>
+      <input name="phone" type="tel" pattern="[0-9]{7,12}" required></span></label>
+    <label>Create password<input name="password" type="password" minlength="10" required autocomplete="new-password"></label>
+    <label>Re-enter password<input name="confirm" type="password" required autocomplete="new-password"></label>
+    <div class="cf-turnstile" data-sitekey="YOUR_TURNSTILE_SITE_KEY"></div>
+    <button type="button" class="alt send">Send OTP</button>
+    <label>OTP<input name="otp" inputmode="numeric" maxlength="6" required></label>
+    <button type="button" class="alt verify">Verify OTP</button>
+    <button class="go" disabled>Sign up</button>
+    <button type="button" class="link swap">Have an account? Log in</button>
+  </form>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

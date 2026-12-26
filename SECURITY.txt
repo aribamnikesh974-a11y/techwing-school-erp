@@ -1,0 +1,9 @@
+SECURITY CHECKLIST (virus, spam, phishing, hacking)
+These are settings and server rules. This file alone protects nothing.
+
+Virus: accept only JPG/PNG photos (max 200 KB) and PDF routines. Check file content, rename files, store in private R2 or OCI Object Storage, scan with ClamAV on an OCI VM.
+Spam: verify the Turnstile token on the server. Rate limit /api/login and /api/otp/*. OTP expires in 5 minutes, 5 attempts.
+Phishing: set SPF, DKIM and DMARC for your domain. Never ask for passwords or OTPs by message. Turn on MFA for GitHub, Cloudflare and OCI.
+Hacking: enable Cloudflare WAF managed rules. Use prepared statements. Hash passwords (PBKDF2 or Argon2). Cookies: HttpOnly, Secure, SameSite=Strict. Filter every query by school_id from the login session, never from the browser. Check role on every request.
+Secrets: keep in Cloudflare secrets or OCI Vault, never in GitHub.
+Data: do not store full Aadhaar numbers. Back up D1 regularly and test restoring.
