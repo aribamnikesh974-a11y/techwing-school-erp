@@ -33,7 +33,13 @@ forms.forEach(form => {
     e.preventDefault();
     run(async () => {
       const r = await api(form.id, data());
-      if (form.id === 'register') msg.textContent = 'Registered. Wait for Admin approval.';
+      if (form.id === 'register') {
+        form.reset();
+        go.disabled = true;
+        forms.forEach(f => f.hidden = f.id !== 'login');
+        msg.textContent = r.status === 'active' ? 'Registered. Please log in.' : 'Registered. Wait for Admin approval.';
+        window.scrollTo(0, 0);
+      }
       else location.href = r.role === 'Teacher' ? '/punch' : '/dashboard';
     });
   };
